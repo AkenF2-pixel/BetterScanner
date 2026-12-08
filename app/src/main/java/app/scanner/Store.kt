@@ -43,10 +43,14 @@ enum class Look(val label: String, val contrast: Float, val offset: Float, val g
 // Each document is a folder in filesDir/docs/<timestamp>/ holding page_000.jpg ... and name.txt.
 class Store(private val ctx: Context) {
     private val root = File(ctx.filesDir, "docs").apply { mkdirs() }
+    private val downloads = MediaStore.Downloads.EXTERNAL_CONTENT_URI
 
     private fun stamp() = SimpleDateFormat("yyyy-MM-dd HH.mm", Locale.US).format(Date())
     private fun safe(s: String) = s.replace(Regex("[\\\\/:*?\"<>|]"), "_")
     private fun page(dir: File, i: Int) = File(dir, "page_%03d.jpg".format(i))
+    private fun isPage(f: File) = f.name.endsWith(".jpg")
+    private fun label(doc: Doc, pages: List<File>) =
+        safe(doc.name) + if (pages.size == doc.pages.size) "" else "_selected"
 
     private fun newDir(): File {
         var id = System.currentTimeMillis()
@@ -55,7 +59,7 @@ class Store(private val ctx: Context) {
     }
 
     private fun read(d: File): Doc? {
-        val pages = d.listFiles { f -> f.name.endsWith(".jpg") }?.sortedBy { it.name }.orEmpty()
+        val pages = d.listFiles { f -> isPage(f) }?.sortedBy { it.name }.orEmpty()
         if (pages.isEmpty()) return null
         val name = File(d, "name.txt").takeIf { it.exists() }?.readText()?.trim().orEmpty().ifEmpty { d.name }
         return Doc(d.name, name, pages)
@@ -64,19 +68,27 @@ class Store(private val ctx: Context) {
     fun list(): List<Doc> =
         root.listFiles().orEmpty().filter { it.isDirectory }.mapNotNull { read(it) }.sortedByDescending { it.created }
 
-    fun thumb(f: File): Bitmap? =
-        BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = 8 })
+    fun thumb(f: File, sample: Int): Bitmap? =
+        BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = sample })
 
-    // ---- create ----
-    fun add(uris: List<Uri>, name: String? = null) {
+    // ---- create / edit ----
+    fun add(uris: List<Uri>, name: String? = null): String {
         val dir = newDir()
-        uris.forEachIndexed { i, u ->
-            ctx.contentResolver.openInputStream(u)!!.use { inp -> page(dir, i).outputStream().use { inp.copyTo(it) } }
-        }
         File(dir, "name.txt").writeText(name ?: "Scan ${stamp()}")
+        append(dir.name, uris)
+        return dir.name
     }
 
-    fun addPdf(uri: Uri) {
+    // Adds pages to the end of an existing document.
+    fun append(id: String, uris: List<Uri>) {
+        val dir = File(root, id)
+        var n = (dir.listFiles { f -> isPage(f) }?.maxOfOrNull { it.name.substring(5, 8).toInt() } ?: -1) + 1
+        uris.forEach { u ->
+            ctx.contentResolver.openInputStream(u)!!.use { inp -> page(dir, n++).outputStream().use { inp.copyTo(it) } }
+        }
+    }
+
+    fun addPdf(uri: Uri): String {
         val dir = newDir()
         ctx.contentResolver.openFileDescriptor(uri, "r")!!.use { fd ->
             PdfRenderer(fd).use { r ->
@@ -91,6 +103,7 @@ class Store(private val ctx: Context) {
             }
         }
         File(dir, "name.txt").writeText("Imported ${stamp()}")
+        return dir.name
     }
 
     fun merge(docs: List<Doc>) {
@@ -103,8 +116,14 @@ class Store(private val ctx: Context) {
 
     fun delete(docs: List<Doc>) = docs.forEach { File(root, it.id).deleteRecursively() }
 
-    // ---- enhance (keeps an .orig copy so "Original" can always restore) ----
-    fun enhance(doc: Doc, look: Look) = doc.pages.forEach { p ->
+    fun deletePages(pages: List<File>) {
+        pages.forEach { it.delete(); File(it.path + ".orig").delete() }
+        val dir = pages.firstOrNull()?.parentFile ?: return
+        if (dir.listFiles { f -> isPage(f) }.isNullOrEmpty()) dir.deleteRecursively() // last page gone = document gone
+    }
+
+    // Keeps an .orig copy so "Original" can always restore.
+    fun enhance(pages: List<File>, look: Look) = pages.forEach { p ->
         val orig = File(p.path + ".orig")
         if (!orig.exists()) p.copyTo(orig)
         if (look == Look.ORIGINAL) {
@@ -119,9 +138,9 @@ class Store(private val ctx: Context) {
     }
 
     // ---- export ----
-    private fun pdf(doc: Doc, out: OutputStream) {
+    private fun pdf(pages: List<File>, out: OutputStream) {
         val pdf = PdfDocument()
-        doc.pages.forEachIndexed { i, p ->
+        pages.forEachIndexed { i, p ->
             val b = BitmapFactory.decodeFile(p.path)
             val w = 595
             val h = (w.toFloat() * b.height / b.width).toInt()
@@ -134,30 +153,36 @@ class Store(private val ctx: Context) {
         pdf.close()
     }
 
-    fun pdfUri(doc: Doc): Uri {
-        val f = File(File(ctx.cacheDir, "pdf").apply { mkdirs() }, "${safe(doc.name)}.pdf")
-        f.outputStream().use { pdf(doc, it) }
+    private fun insert(collection: Uri, name: String, mime: String, relPath: String, write: (OutputStream) -> Unit) {
+        val v = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+        }
+        val uri = ctx.contentResolver.insert(collection, v)!!
+        ctx.contentResolver.openOutputStream(uri)!!.use(write)
+    }
+
+    fun pdfUri(doc: Doc, pages: List<File>): Uri {
+        val f = File(File(ctx.cacheDir, "pdf").apply { mkdirs() }, "${label(doc, pages)}.pdf")
+        f.outputStream().use { pdf(pages, it) }
         return FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", f)
     }
 
-    fun savePdf(doc: Doc) {
-        val v = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, "${safe(doc.name)}.pdf")
-            put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
-            put(MediaStore.Downloads.RELATIVE_PATH, "Download/Scans")
-        }
-        val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)!!
-        ctx.contentResolver.openOutputStream(uri)!!.use { pdf(doc, it) }
+    // One PDF containing the given pages.
+    fun savePdf(doc: Doc, pages: List<File>) =
+        insert(downloads, "${label(doc, pages)}.pdf", "application/pdf", "Download/Scans") { pdf(pages, it) }
+
+    // One PDF per page.
+    fun savePdfEach(doc: Doc, pages: List<File>) = pages.forEach { p ->
+        insert(downloads, "${safe(doc.name)}_${doc.pages.indexOf(p) + 1}.pdf", "application/pdf", "Download/Scans") { pdf(listOf(p), it) }
     }
 
-    fun saveImages(doc: Doc) = doc.pages.forEachIndexed { i, p ->
-        val v = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "${safe(doc.name)}_${i + 1}.jpg")
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Scans")
+    // One JPG per page.
+    fun saveImages(doc: Doc, pages: List<File>) = pages.forEach { p ->
+        insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${safe(doc.name)}_${doc.pages.indexOf(p) + 1}.jpg", "image/jpeg", "Pictures/Scans") { o ->
+            p.inputStream().use { it.copyTo(o) }
         }
-        val uri = ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v)!!
-        ctx.contentResolver.openOutputStream(uri)!!.use { o -> p.inputStream().use { it.copyTo(o) } }
     }
 
     // ---- OCR (on-device, Latin script) ----
